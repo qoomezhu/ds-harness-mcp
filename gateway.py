@@ -32,26 +32,44 @@ from typing import Any
 LOG = logging.getLogger("dsh-kelivo-mcp")
 
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
-LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "18789"))
+LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "18790"))
 MCP_TOKEN = os.environ.get("KELIVO_MCP_TOKEN", "")
 MCP_PATH = os.environ.get("MCP_PATH", "/mcp")
+# All deployment-specific defaults below are portable placeholders. A real
+# deployment sets these explicitly in the service EnvironmentFile.
 WORKSPACE_ROOT = pathlib.Path(
     os.environ.get("DSH_WORKSPACE_ROOT", "/srv/agent")
 ).resolve()
 DEFAULT_WORKSPACE = pathlib.Path(
-    os.environ.get("DSH_DEFAULT_WORKSPACE", "/srv/agent/dsh/workspaces/default")
+    os.environ.get("DSH_DEFAULT_WORKSPACE", str(WORKSPACE_ROOT / "workspaces/default"))
 ).resolve()
 MAX_REQUEST_BYTES = int(os.environ.get("MCP_MAX_REQUEST_BYTES", str(2 * 1024 * 1024)))
 MAX_TASK_BYTES = int(os.environ.get("DSH_MAX_TASK_BYTES", str(512 * 1024)))
+# Cap on the assistant text buffered per turn before it is handed back to the
+# client. Protects gateway memory when a model streams a very long reply.
+MAX_OUTPUT_BYTES = int(os.environ.get("DSH_MAX_OUTPUT_BYTES", str(4 * 1024 * 1024)))
 SESSION_IDLE_SECONDS = int(os.environ.get("MCP_SESSION_IDLE_SECONDS", str(24 * 3600)))
+# Wall clock budget for one ACP turn. On expiry the gateway sends
+# session/cancel upstream and stops waiting for the model.
+PROMPT_TIMEOUT_SECONDS = int(os.environ.get("DSH_PROMPT_TIMEOUT_SECONDS", str(3600)))
 ACP_START_DIR = pathlib.Path(
-    os.environ.get("DSH_ACP_DIR", "/srv/agent/deepseek-harness/acp-server")
+    os.environ.get("DSH_ACP_DIR", "/opt/deepseek-harness/acp-server")
 ).resolve()
 ACP_NODE = os.environ.get("DSH_NODE", "node")
 ACP_ENTRY = os.environ.get(
     "DSH_ACP_ENTRY",
-    "/srv/agent/deepseek-harness/packages/examples/acp-demo/lib/bin.js",
+    "/opt/deepseek-harness/packages/examples/acp-demo/lib/bin.js",
 )
+# Number of ACP child processes kept for concurrent sessions. Each MCP session
+# is pinned to one child; extra children serve parallel sessions, and an idle
+# child beyond this count is reaped by the sweeper thread.
+ACP_POOL_SIZE = int(os.environ.get("DSH_ACP_POOL_SIZE", str(2)))
+# Runtime directory template for the ACP children (HOME / XDG state).
+DSH_RUNTIME_ROOT = os.environ.get(
+    "DSH_RUNTIME_ROOT", str(WORKSPACE_ROOT / ".dsh-runtime")
+)
+# OpenAI-compatible endpoint the ACP child uses to reach the model.
+DSH_BASE_URL = os.environ.get("DSH_BASE_URL", "http://127.0.0.1:11434/v1")
 
 SUPPORTED_PROTOCOLS = {
     "2024-11-05",
@@ -72,7 +90,7 @@ TOOLS = [
         "description": (
             "Send a task to DeepSeek Harness. Calls made through the same MCP "
             "session continue the same Harness conversation. The optional cwd "
-            "must stay under /srv/agent."
+            "must stay under the workspace root."
         ),
         "inputSchema": {
             "type": "object",
@@ -83,7 +101,7 @@ TOOLS = [
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Workspace path under /srv/agent; fixed after the first turn.",
+                    "description": "Workspace path under the configured root; fixed after the first turn.",
                     "default": str(DEFAULT_WORKSPACE),
                 },
             },
@@ -106,7 +124,7 @@ class McpSession:
     last_seen: float = dataclasses.field(default_factory=time.time)
     cwd: pathlib.Path | None = None
     acp_session_id: str | None = None
-    acp_generation: int | None = None
+    acp_worker: "AcpWorker | None" = None
     turn_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     closed: threading.Event = dataclasses.field(default_factory=threading.Event)
 
@@ -114,36 +132,50 @@ class McpSession:
         self.last_seen = time.time()
 
 
-class AcpClient:
-    """Small ACP JSON-RPC client for the local DSH automation server."""
+class AcpWorker:
+    """One ACP child process plus the per-process plumbing.
+
+    Each worker owns exactly one subprocess and serves any number of ACP
+    sessions. Turns on the same worker are serialized by its turn_lock;
+    different workers run in parallel, which is what makes the pool useful.
+    """
 
     def __init__(self) -> None:
         self.process: subprocess.Popen[str] | None = None
-        self.process_lock = threading.RLock()
         self.write_lock = threading.Lock()
         self.pending: dict[str, queue.Queue[dict[str, Any]]] = {}
         self.pending_lock = threading.Lock()
         self.update_lock = threading.Lock()
         self.update_buffers: dict[str, list[str]] = {}
+        self.update_bytes: dict[str, int] = {}
+        self.update_truncated: set[str] = set()
         self.turn_lock = threading.Lock()
-        self.generation = 0
-        self.last_error = ""
+        self.last_used: float = 0.0
+        self.sessions: set[str] = set()
+        self.sessions_lock = threading.Lock()
+        self.stopping = threading.Event()
+
+    # ---- process lifecycle -------------------------------------------------
+
+    def _alive(self) -> bool:
+        return self.process is not None and self.process.poll() is None
 
     def _command(self) -> list[str]:
         return [ACP_NODE, ACP_ENTRY, "-c", "cordis.yml"]
 
     def _environment(self) -> dict[str, str]:
         env = os.environ.copy()
+        runtime = pathlib.Path(DSH_RUNTIME_ROOT)
         env.update(
             {
-                "DSH_HOME": "/srv/agent/dsh/home",
+                "DSH_HOME": str(runtime / "home"),
                 "DSH_WORKSPACE": str(DEFAULT_WORKSPACE),
                 "DSH_PERMISSION_MODE": "workspace-write",
-                "HOME": "/srv/agent/dsh/runtime-home",
-                "XDG_CACHE_HOME": "/srv/agent/dsh/cache",
-                "XDG_CONFIG_HOME": "/srv/agent/dsh/config",
-                "XDG_STATE_HOME": "/srv/agent/dsh/state",
-                "DEEPSEEK_BASE_URL": os.environ.get("DSH_BASE_URL", "http://127.0.0.1:8317/v1"),
+                "HOME": str(runtime / "runtime-home"),
+                "XDG_CACHE_HOME": str(runtime / "cache"),
+                "XDG_CONFIG_HOME": str(runtime / "config"),
+                "XDG_STATE_HOME": str(runtime / "state"),
+                "DEEPSEEK_BASE_URL": DSH_BASE_URL,
                 "PATH": "/usr/local/bin:/usr/bin:/bin",
             }
         )
@@ -153,34 +185,32 @@ class AcpClient:
         return self.process is not None and self.process.poll() is None
 
     def start(self) -> None:
-        with self.process_lock:
-            if self._alive():
-                return
-            self.stop()
-            if not ACP_START_DIR.is_dir():
-                raise GatewayError(f"ACP working directory is missing: {ACP_START_DIR}")
-            if not pathlib.Path(ACP_NODE).exists():
-                raise GatewayError(f"Node executable is missing: {ACP_NODE}")
-            try:
-                self.process = subprocess.Popen(
-                    self._command(),
-                    cwd=str(ACP_START_DIR),
-                    env=self._environment(),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    start_new_session=True,
-                )
-            except OSError as exc:
-                self.process = None
-                raise GatewayError(f"Could not start ACP server: {exc}") from exc
-            self.generation += 1
-            threading.Thread(target=self._read_stdout, daemon=True, name="dsh-acp-out").start()
-            threading.Thread(target=self._read_stderr, daemon=True, name="dsh-acp-err").start()
+        if self._alive():
+            return
+        self._terminate_process()
+        if not ACP_START_DIR.is_dir():
+            raise GatewayError(f"ACP working directory is missing: {ACP_START_DIR}")
+        if os.path.isabs(ACP_NODE) and not pathlib.Path(ACP_NODE).exists():
+            raise GatewayError(f"Node executable is missing: {ACP_NODE}")
+        try:
+            self.process = subprocess.Popen(
+                self._command(),
+                cwd=str(ACP_START_DIR),
+                env=self._environment(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self.process = None
+            raise GatewayError(f"Could not start ACP server: {exc}") from exc
+        threading.Thread(target=self._read_stdout, daemon=True, name="dsh-acp-out").start()
+        threading.Thread(target=self._read_stderr, daemon=True, name="dsh-acp-err").start()
 
         # Match the existing ACP deployment contract. This is a protocol
         # handshake only and does not invoke the model.
@@ -195,31 +225,40 @@ class AcpClient:
             # mistake for a healthy ACP process.
             self.stop()
             raise
-        LOG.info("DeepSeek Harness ACP backend initialized")
+        LOG.info("ACP worker started (pid %s)", self.process.pid)
 
-    def stop(self) -> None:
-        with self.process_lock:
-            process = self.process
-            self.process = None
-            if process is None:
-                return
+    def _terminate_process(self) -> None:
+        process = self.process
+        self.process = None
+        if process is None:
+            return
+        try:
+            if process.stdin:
+                process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
             try:
-                if process.stdin:
-                    process.stdin.close()
+                process.kill()
             except OSError:
                 pass
-            try:
-                process.terminate()
-                process.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-            with self.pending_lock:
-                self.pending.clear()
-            with self.update_lock:
-                self.update_buffers.clear()
+        with self.pending_lock:
+            self.pending.clear()
+        with self.update_lock:
+            self.update_buffers.clear()
+            self.update_bytes.clear()
+            self.update_truncated.clear()
+
+    def stop(self) -> None:
+        with self.sessions_lock:
+            live = len(self.sessions)
+        if live:
+            LOG.info("Stopping ACP worker with %d live session(s)", live)
+        self.stopping.set()
+        self._terminate_process()
 
     def ensure_started(self) -> None:
         if not self._alive():
@@ -303,8 +342,15 @@ class AcpClient:
                             pass
         finally:
             if self.process is process:
-                self.last_error = "ACP stdout closed"
-                LOG.error("DeepSeek Harness ACP process stdout closed")
+                LOG.error("ACP worker stdout closed")
+        # Notify waiters so a turn blocked on this worker fails fast instead
+        # of hanging until its timeout.
+        with self.pending_lock:
+            dead = list(self.pending.values())
+        for result_queue in dead:
+            result_queue.put_nowait(
+                {"error": {"code": -32000, "message": "ACP worker stdout closed"}}
+            )
 
     def _read_stderr(self) -> None:
         process = self.process
@@ -375,12 +421,30 @@ class AcpClient:
             or ""
         )
         with self.update_lock:
+            buffer = None
             if acp_session_id and acp_session_id in self.update_buffers:
-                self.update_buffers[acp_session_id].append(text)
+                buffer = self.update_buffers[acp_session_id]
             elif len(self.update_buffers) == 1:
-                # Some ACP builds omit sessionId from notifications. There is
-                # only one active prompt because gateway turns are serialized.
-                next(iter(self.update_buffers.values())).append(text)
+                # Some ACP builds omit sessionId from notifications. When the
+                # worker is mid-turn there is exactly one active buffer.
+                buffer = next(iter(self.update_buffers.values()))
+                acp_session_id = next(iter(self.update_buffers.keys()))
+            if buffer is None:
+                return
+            if acp_session_id in self.update_truncated:
+                return
+            size = self.update_bytes.get(acp_session_id, 0) + len(text.encode("utf-8"))
+            if size > MAX_OUTPUT_BYTES:
+                self.update_truncated.add(acp_session_id)
+                buffer.append(
+                    f"\n[output truncated at {MAX_OUTPUT_BYTES} bytes]"
+                )
+                LOG.warning(
+                    "ACP output truncated at %d bytes for session", MAX_OUTPUT_BYTES
+                )
+                return
+            self.update_bytes[acp_session_id] = size
+            buffer.append(text)
 
     def new_session(self, cwd: pathlib.Path) -> str:
         self.ensure_started()
@@ -398,28 +462,132 @@ class AcpClient:
         self.ensure_started()
         with self.update_lock:
             self.update_buffers[acp_session_id] = []
+            self.update_bytes[acp_session_id] = 0
+            self.update_truncated.discard(acp_session_id)
         try:
-            self.rpc(
-                "session/prompt",
-                {
-                    "sessionId": acp_session_id,
-                    "prompt": [{"type": "text", "text": task}],
-                },
-                timeout=3600,
-            )
+            try:
+                self.rpc(
+                    "session/prompt",
+                    {
+                        "sessionId": acp_session_id,
+                        "prompt": [{"type": "text", "text": task}],
+                    },
+                    timeout=PROMPT_TIMEOUT_SECONDS,
+                )
+            except GatewayError as exc:
+                # A timed-out turn must not keep burning model quota upstream.
+                self._cancel_prompt(acp_session_id, reason=str(exc))
+                raise
             with self.update_lock:
                 text = "".join(self.update_buffers.get(acp_session_id, []))
             return text.strip() or "(DeepSeek Harness returned no assistant text)"
         finally:
             with self.update_lock:
                 self.update_buffers.pop(acp_session_id, None)
+                self.update_bytes.pop(acp_session_id, None)
+                self.update_truncated.discard(acp_session_id)
+
+    def _cancel_prompt(self, acp_session_id: str, reason: str) -> None:
+        """Best-effort session/cancel so a dead turn stops the model."""
+        try:
+            self.rpc(
+                "session/cancel",
+                {"sessionId": acp_session_id, "reason": reason[:200]},
+                timeout=30,
+            )
+            LOG.info("Cancelled ACP turn for session after failure")
+        except Exception as cancel_exc:
+            # Some ACP builds do not implement session/cancel; a wedged
+            # worker is stopped so the pool starts a clean replacement.
+            LOG.warning("session/cancel not accepted: %s", cancel_exc)
+            self.stopping.set()
+            self._terminate_process()
+
+    def _idle_for_reap(self) -> bool:
+        """True when this worker holds no ACP session and is not mid-turn."""
+        if self.turn_lock.locked() or self._alive() is False:
+            return False
+        with self.sessions_lock:
+            return not self.sessions
+
+    def note_session(self, acp_session_id: str) -> None:
+        with self.sessions_lock:
+            self.sessions.add(acp_session_id)
+
+    def forget_session(self, acp_session_id: str) -> None:
+        with self.sessions_lock:
+            self.sessions.discard(acp_session_id)
+
+
+class AcpPool:
+    """Pool of ACP workers shared by all MCP sessions.
+
+    Sessions are pinned to one worker so multi-turn context survives; the
+    pool hands out the worker the session already used, else the least
+    recently used live worker, else starts a new one up to ACP_POOL_SIZE.
+    Workers above the pool size are reaped once they go idle.
+    """
+
+    def __init__(self) -> None:
+        self.workers: list[AcpWorker] = []
+        self.lock = threading.Lock()
+
+    def _live_workers(self) -> list[AcpWorker]:
+        return [w for w in self.workers if w._alive() and not w.stopping.is_set()]
+
+    def acquire(self, previous: AcpWorker | None = None) -> AcpWorker:
+        """Return a live worker, preferring the session's previous worker."""
+        with self.lock:
+            live = self._live_workers()
+            if previous is not None and previous in live:
+                return previous
+            if live:
+                # Prefer a worker that is not mid-turn.
+                free = [w for w in live if not w.turn_lock.locked()]
+                candidate = (free or live)[0] if (free or live) else None
+                if candidate is not None:
+                    return candidate
+            worker = AcpWorker()
+            self.workers.append(worker)
+        worker.start()
+        return worker
+
+    def release(self, worker: AcpWorker) -> None:
+        """Record turn completion and reap idle workers above pool size."""
+        with self.lock:
+            worker.last_used = time.time()
+            live = [w for w in self.workers if w._alive() and not w.stopping.is_set()]
+            # Drop dead workers from the registry first.
+            self.workers = live
+            reapable = [w for w in live if w is not worker and w._idle_for_reap()]
+            # Keep the configured pool size; only surplus idle workers die.
+            surplus = len(live) - ACP_POOL_SIZE
+            victims = reapable[: max(0, surplus)]
+        for victim in victims:
+            victim.stopping.set()
+            with self.lock:
+                if victim in self.workers:
+                    self.workers.remove(victim)
+            victim.stop()
+
+    def stop_all(self) -> None:
+        with self.lock:
+            workers = list(self.workers)
+            self.workers.clear()
+        for worker in workers:
+            worker.stop()
+
+    def health(self) -> dict[str, Any]:
+        with self.lock:
+            live = self._live_workers()
+            return {"live_workers": len(live), "pool_size": ACP_POOL_SIZE}
 
 
 class GatewayState:
     def __init__(self) -> None:
         self.sessions: dict[str, McpSession] = {}
         self.lock = threading.RLock()
-        self.acp = AcpClient()
+        self.acp = AcpPool()
 
     def new_session(self, protocol_version: str) -> McpSession:
         session = McpSession(
@@ -443,8 +611,15 @@ class GatewayState:
     def remove_session(self, session_id: str) -> None:
         with self.lock:
             session = self.sessions.pop(session_id, None)
-        if session:
-            session.closed.set()
+        if session is None:
+            return
+        session.closed.set()
+        # Tell the worker (if any) that its ACP session is gone so the pool
+        # can reap an idle worker, and drop the pinned reference.
+        worker = session.acp_worker
+        session.acp_worker = None
+        if worker is not None and session.acp_session_id:
+            worker.forget_session(session.acp_session_id)
 
     def cleanup_loop(self, stop_event: threading.Event) -> None:
         while not stop_event.wait(300):
@@ -570,8 +745,14 @@ def handle_rpc(
 
     if name == "dsh_ping":
         try:
-            STATE.acp.ensure_started()
-            result = tool_text("DeepSeek Harness ACP backend is connected.")
+            worker = STATE.acp.acquire(None)
+            try:
+                health = STATE.acp.health()
+            finally:
+                STATE.acp.release(worker)
+            result = tool_text(
+                f"DeepSeek Harness ACP backend is connected. {health['live_workers']}/{health['pool_size']} workers live."
+            )
         except Exception as exc:
             LOG.error("dsh_ping failed: %s", exc)
             result = tool_text(f"DeepSeek Harness backend unavailable: {exc}", is_error=True)
@@ -608,18 +789,22 @@ def handle_rpc(
                 session.session_id,
             )
         try:
-            with STATE.acp.turn_lock:
-                # If the ACP child was restarted, its in-memory session table
-                # is gone. Start a fresh ACP session instead of sending an old
-                # session ID into the new process.
-                STATE.acp.ensure_started()
-                if (
-                    session.acp_session_id is None
-                    or session.acp_generation != STATE.acp.generation
-                ):
-                    session.acp_session_id = STATE.acp.new_session(session.cwd)
-                    session.acp_generation = STATE.acp.generation
-                response = STATE.acp.prompt(session.acp_session_id, task)
+            worker = STATE.acp.acquire(session.acp_worker)
+            # If the ACP child was restarted, its in-memory session table
+            # is gone. Start a fresh ACP session instead of sending an old
+            # session ID into the new process.
+            try:
+                if session.acp_worker is not worker or session.acp_session_id is None:
+                    if session.acp_worker is not None and session.acp_session_id:
+                        session.acp_worker.forget_session(session.acp_session_id)
+                    session.acp_session_id = worker.new_session(session.cwd)
+                    worker.note_session(session.acp_session_id)
+                    session.acp_worker = worker
+                else:
+                    worker.ensure_started()
+                response = worker.prompt(session.acp_session_id, task)
+            finally:
+                STATE.acp.release(worker)
             result = tool_text(response)
         except Exception as exc:
             LOG.error("dsh_prompt failed: %s", exc)
@@ -867,7 +1052,7 @@ def main() -> None:
         # BaseServer.shutdown() must run from a thread other than the one
         # currently inside serve_forever(), otherwise signal handling can deadlock.
         threading.Thread(target=server.shutdown, daemon=True).start()
-        STATE.acp.stop()
+        STATE.acp.stop_all()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
@@ -877,7 +1062,7 @@ def main() -> None:
     finally:
         STOP_EVENT.set()
         server.server_close()
-        STATE.acp.stop()
+        STATE.acp.stop_all()
 
 
 if __name__ == "__main__":

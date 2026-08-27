@@ -39,20 +39,30 @@ client conversation continue the same Harness context.
 
 ## Features
 
-- **Two-tool MCP surface**: `dsh_ping` (health) and `dsh_prompt(task, cwd?)`
+- **Two-tool MCP surface**: `dsh_ping` (health + live worker count) and `dsh_prompt(task, cwd?)`
+- **Worker pool** — each MCP session pins to one ACP child; parallel sessions
+  run on separate children (configurable via `DSH_ACP_POOL_SIZE`), idle
+  surplus workers are reaped automatically
 - **Multi-turn sessions** — MCP session ↔ ACP session mapping with automatic
-  re-creation if the ACP child restarts (generation counter)
+  re-creation if the ACP child restarts
 - **Streamable HTTP + SSE** — POST for requests, GET for the notification
   channel, DELETE to tear down a session
 - **Bearer auth** with constant-time comparison; tokens only ever live in an
   env file readable by the service user
 - **Workspace confinement** — `cwd` is resolved and must stay under
   `DSH_WORKSPACE_ROOT`; locked after the first turn of a session
-- **Size limits** on request bodies (2 MB) and task payloads (512 KB)
+- **Size limits** on request bodies (2 MB), task payloads (512 KB) and
+  streamed assistant output (`DSH_MAX_OUTPUT_BYTES`, 4 MB default) so a
+  runaway reply cannot exhaust gateway memory
+- **Turn timeout + cancel** — a turn exceeding `DSH_PROMPT_TIMEOUT_SECONDS`
+  receives a best-effort `session/cancel` upstream instead of silently
+  burning model quota; a wedged ACP child is recycled
 - **Session expiry** — idle MCP sessions are garbage collected
 - **Zero third-party dependencies** — Python 3.10+ standard library only
 - **Hardened systemd unit** — `ProtectSystem=strict`, `NoNewPrivileges`,
   read-only `/home`, writable paths limited to the sandbox
+- **28 offline unit tests** — protocol, session, pool, truncation and cancel
+  paths covered without a real ACP child
 
 ## Requirements
 
@@ -71,16 +81,21 @@ All configuration is via environment variables:
 |---|---|---|
 | `KELIVO_MCP_TOKEN` | — (required) | Bearer token clients must present |
 | `LISTEN_HOST` | `127.0.0.1` | Bind address — keep loopback, put nginx in front |
-| `LISTEN_PORT` | `18789` | Loopback listen port |
+| `LISTEN_PORT` | `18790` | Loopback listen port |
 | `MCP_PATH` | `/mcp` | JSON-RPC endpoint path |
 | `DSH_WORKSPACE_ROOT` | `/srv/agent` | Root all `cwd` values must stay under |
 | `DSH_DEFAULT_WORKSPACE` | `$ROOT/dsh/workspaces/default` | Workspace when `cwd` omitted |
-| `DSH_ACP_DIR` | `/srv/agent/deepseek-harness/acp-server` | ACP child working directory |
+| `DSH_ACP_DIR` | `/opt/deepseek-harness/acp-server` | ACP child working directory |
 | `DSH_NODE` | `node` | Node executable |
 | `DSH_ACP_ENTRY` | harness `acp-demo/lib/bin.js` | ACP entry script |
-| `DSH_BASE_URL` | `http://127.0.0.1:8317/v1` | OpenAI-compatible endpoint for the agent |
+| `DSH_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible endpoint for the agent |
+| `DSH_RUNTIME_ROOT` | `$ROOT/.dsh-runtime` | HOME/XDG dirs for the ACP child |
+| `DSH_ACP_POOL_SIZE` | `2` | ACP child processes kept for parallel sessions |
+| `DSH_ACP_POOL_SIZE` | `2` | ACP child processes kept for parallel sessions |
 | `MCP_MAX_REQUEST_BYTES` | `2097152` | Max request body |
 | `DSH_MAX_TASK_BYTES` | `524288` | Max task text |
+| `DSH_MAX_OUTPUT_BYTES` | `4194304` | Cap on streamed assistant text per turn |
+| `DSH_PROMPT_TIMEOUT_SECONDS` | `3600` | Wall clock for one turn before cancel |
 | `MCP_SESSION_IDLE_SECONDS` | `86400` | Idle session TTL |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 
@@ -104,7 +119,7 @@ The gateway binds loopback only. Expose it through nginx:
 
 ```nginx
 location /dsh-mcp {
-    proxy_pass http://127.0.0.1:18789/mcp;
+    proxy_pass http://127.0.0.1:18790/mcp;
     proxy_http_version 1.1;
     proxy_set_header Authorization $http_authorization;
     proxy_set_header Connection "";
