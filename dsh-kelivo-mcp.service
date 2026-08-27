@@ -1,0 +1,23 @@
+[Unit]
+Description=Remote MCP gateway for DeepSeek Harness ACP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/dsh-kelivo-mcp
+EnvironmentFile=/etc/default/dsh-kelivo-mcp
+ExecStart=/usr/bin/python3 /opt/dsh-kelivo-mcp/gateway.py
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/agent /opt/dsh-kelivo-mcp /tmp
+
+[Install]
+WantedBy=multi-user.target
