@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""Authenticated Streamable HTTP MCP gateway for DeepSeek Harness ACP.
-
-The gateway exposes a deliberately small MCP surface for Kelivo:
-  - dsh_ping
-  - dsh_prompt(task, cwd?)
-
-One MCP session is mapped to one ACP session, so repeated dsh_prompt calls from
-one live Kelivo MCP connection continue the same DeepSeek Harness conversation.
-The gateway never exposes the DeepSeek API key and only binds to loopback; nginx
-provides the public HTTPS endpoint and forwards the Bearer header.
-"""
+"""Bridge Streamable HTTP or stdio MCP clients to `dsh --profile acp`."""
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import hmac
 import http.server
@@ -21,24 +12,46 @@ import os
 import pathlib
 import queue
 import secrets
+import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, BinaryIO, TextIO
 
 
 LOG = logging.getLogger("dsh-kelivo-mcp")
 
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "127.0.0.1")
-LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "18790"))
+LISTEN_PORT = os.environ.get("LISTEN_PORT", "18790")
 MCP_TOKEN = os.environ.get("KELIVO_MCP_TOKEN", "")
 MCP_PATH = os.environ.get("MCP_PATH", "/mcp")
-# All deployment-specific defaults below are portable placeholders. A real
-# deployment sets these explicitly in the service EnvironmentFile.
-WORKSPACE_ROOT = pathlib.Path(
-    os.environ.get("DSH_WORKSPACE_ROOT", "/srv/agent")
+# Parse the CLI before deriving paths and the tools/list schema. Importing the
+# gateway as a library must not consume the caller's command line.
+MCP_TRANSPORT = os.environ.get("MCP_TRANSPORT", "http").strip().lower() or "http"
+
+
+def choose_transport(argv: list[str] | None = None) -> str:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--transport", choices=("http", "stdio"))
+    mode.add_argument("--stdio", dest="transport", action="store_const", const="stdio")
+    mode.add_argument("--http", dest="transport", action="store_const", const="http")
+    transport = parser.parse_args(argv).transport or MCP_TRANSPORT
+    if transport not in ("http", "stdio"):
+        parser.error("MCP_TRANSPORT must be http or stdio")
+    return transport
+
+
+if __name__ == "__main__":
+    MCP_TRANSPORT = choose_transport()
+
+DESKTOP_DEFAULT = MCP_TRANSPORT == "stdio" and "DSH_WORKSPACE_ROOT" not in os.environ
+WORKSPACE_ROOT = (
+    pathlib.Path.home() / ".local/share/ds-harness-mcp" if DESKTOP_DEFAULT
+    else pathlib.Path(os.environ.get("DSH_WORKSPACE_ROOT", "/srv/agent"))
 ).resolve()
 DEFAULT_WORKSPACE = pathlib.Path(
     os.environ.get("DSH_DEFAULT_WORKSPACE", str(WORKSPACE_ROOT / "workspaces/default"))
@@ -52,24 +65,54 @@ SESSION_IDLE_SECONDS = int(os.environ.get("MCP_SESSION_IDLE_SECONDS", str(24 * 3
 # Wall clock budget for one ACP turn. On expiry the gateway sends
 # session/cancel upstream and stops waiting for the model.
 PROMPT_TIMEOUT_SECONDS = int(os.environ.get("DSH_PROMPT_TIMEOUT_SECONDS", str(3600)))
-ACP_START_DIR = pathlib.Path(
-    os.environ.get("DSH_ACP_DIR", "/opt/deepseek-harness/acp-server")
-).resolve()
+DSH_ACP_COMMAND = os.environ.get("DSH_ACP_COMMAND", "").strip()
+ACP_BIN = os.environ.get("DSH_BIN", "dsh")
+ACP_PROFILE = os.environ.get("DSH_ACP_PROFILE", "acp")
+ACP_START_DIR_TEXT = os.environ.get("DSH_ACP_DIR", "").strip()
+ACP_START_DIR = (
+    pathlib.Path(ACP_START_DIR_TEXT).resolve() if ACP_START_DIR_TEXT else None
+)
 ACP_NODE = os.environ.get("DSH_NODE", "node")
-ACP_ENTRY = os.environ.get(
-    "DSH_ACP_ENTRY",
-    "/opt/deepseek-harness/packages/examples/acp-demo/lib/bin.js",
-)
-# Number of ACP child processes kept for concurrent sessions. Each MCP session
-# is pinned to one child; extra children serve parallel sessions, and an idle
-# child beyond this count is reaped by the sweeper thread.
-ACP_POOL_SIZE = int(os.environ.get("DSH_ACP_POOL_SIZE", str(2)))
-# Runtime directory template for the ACP children (HOME / XDG state).
-DSH_RUNTIME_ROOT = os.environ.get(
-    "DSH_RUNTIME_ROOT", str(WORKSPACE_ROOT / ".dsh-runtime")
-)
-# OpenAI-compatible endpoint the ACP child uses to reach the model.
-DSH_BASE_URL = os.environ.get("DSH_BASE_URL", "http://127.0.0.1:11434/v1")
+ACP_ENTRY = os.environ.get("DSH_ACP_ENTRY", "").strip()
+ACP_CONFIG = os.environ.get("DSH_ACP_CONFIG", "cordis.yml")
+ACP_POOL_SIZE = int(os.environ.get("DSH_ACP_POOL_SIZE", "2"))
+DSH_RUNTIME_ROOT = pathlib.Path(
+    os.environ.get("DSH_RUNTIME_ROOT", str(WORKSPACE_ROOT / ".dsh-runtime"))
+).resolve()
+DSH_BASE_URL = os.environ.get("DSH_BASE_URL", "")
+INITIALIZE_PROTOCOL_VERSION = 1
+GATEWAY_VERSION = "1.1.0"
+
+
+def acp_command() -> list[str]:
+    """Return the ACP child command line.
+
+    Priority: explicit DSH_ACP_COMMAND (shell-quoted), legacy DSH_ACP_ENTRY
+    example script, then the dsh launcher's `acp` profile (`dsh --profile acp`).
+    """
+    if DSH_ACP_COMMAND:
+        try:
+            return shlex.split(DSH_ACP_COMMAND)
+        except ValueError as exc:
+            raise GatewayError("Invalid DSH_ACP_COMMAND quoting") from exc
+    if ACP_ENTRY:
+        return [ACP_NODE, ACP_ENTRY, "-c", ACP_CONFIG]
+    return [ACP_BIN, "--profile", ACP_PROFILE]
+
+
+def acp_working_dir() -> pathlib.Path:
+    """Return the ACP child's working directory, creating the runtime one."""
+    if ACP_START_DIR is not None:
+        if not ACP_START_DIR.is_dir():
+            raise GatewayError(f"ACP working directory is missing: {ACP_START_DIR}")
+        return ACP_START_DIR
+    runtime = pathlib.Path(DSH_RUNTIME_ROOT)
+    try:
+        runtime.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise GatewayError(f"Could not create ACP runtime directory: {exc}") from exc
+    return runtime
+
 
 SUPPORTED_PROTOCOLS = {
     "2024-11-05",
@@ -154,6 +197,7 @@ class AcpWorker:
         self.sessions: set[str] = set()
         self.sessions_lock = threading.Lock()
         self.stopping = threading.Event()
+        self.initialize_result: dict[str, Any] = {}
 
     # ---- process lifecycle -------------------------------------------------
 
@@ -161,41 +205,49 @@ class AcpWorker:
         return self.process is not None and self.process.poll() is None
 
     def _command(self) -> list[str]:
-        return [ACP_NODE, ACP_ENTRY, "-c", "cordis.yml"]
+        return acp_command()
 
     def _environment(self) -> dict[str, str]:
         env = os.environ.copy()
+        env.pop("KELIVO_MCP_TOKEN", None)
         runtime = pathlib.Path(DSH_RUNTIME_ROOT)
+        dsh_home = pathlib.Path(env.get("DSH_HOME") or runtime / "home").resolve()
+        if DSH_BASE_URL:
+            env["DEEPSEEK_BASE_URL"] = DSH_BASE_URL
+        if ACP_ENTRY and not DSH_ACP_COMMAND:
+            env.setdefault("DEEPSEEK_BASE_URL", "http://127.0.0.1:11434/v1")
+            env["DSH_WORKSPACE"] = str(DEFAULT_WORKSPACE)
+        else:
+            env.pop("DSH_WORKSPACE", None)
         env.update(
             {
-                "DSH_HOME": str(runtime / "home"),
-                "DSH_WORKSPACE": str(DEFAULT_WORKSPACE),
-                "DSH_PERMISSION_MODE": "workspace-write",
+                "DSH_HOME": str(dsh_home),
+                "DSH_PERMISSION_MODE": os.environ.get("DSH_PERMISSION_MODE", "workspace-write"),
                 "HOME": str(runtime / "runtime-home"),
                 "XDG_CACHE_HOME": str(runtime / "cache"),
                 "XDG_CONFIG_HOME": str(runtime / "config"),
                 "XDG_STATE_HOME": str(runtime / "state"),
-                "DEEPSEEK_BASE_URL": DSH_BASE_URL,
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "DSH_TELEMETRY_DISABLED": os.environ.get("DSH_TELEMETRY_DISABLED", "1"),
+                "PATH": env.get("DSH_PATH") or env.get("PATH") or os.defpath,
             }
         )
         return env
-
-    def _alive(self) -> bool:
-        return self.process is not None and self.process.poll() is None
 
     def start(self) -> None:
         if self._alive():
             return
         self._terminate_process()
-        if not ACP_START_DIR.is_dir():
-            raise GatewayError(f"ACP working directory is missing: {ACP_START_DIR}")
-        if os.path.isabs(ACP_NODE) and not pathlib.Path(ACP_NODE).exists():
-            raise GatewayError(f"Node executable is missing: {ACP_NODE}")
+        command = self._command()
+        if not command:
+            raise GatewayError("ACP command is empty")
+        cwd = acp_working_dir()
+        if ACP_ENTRY and not DSH_ACP_COMMAND:
+            if os.path.isabs(ACP_NODE) and not pathlib.Path(ACP_NODE).exists():
+                raise GatewayError(f"Node executable is missing: {ACP_NODE}")
         try:
             self.process = subprocess.Popen(
-                self._command(),
-                cwd=str(ACP_START_DIR),
+                command,
+                cwd=str(cwd),
                 env=self._environment(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -212,14 +264,21 @@ class AcpWorker:
         threading.Thread(target=self._read_stdout, daemon=True, name="dsh-acp-out").start()
         threading.Thread(target=self._read_stderr, daemon=True, name="dsh-acp-err").start()
 
-        # Match the existing ACP deployment contract. This is a protocol
-        # handshake only and does not invoke the model.
+        # ACP v1 handshake (dsh --profile acp). This is a protocol handshake
+        # only and does not invoke the model.
         try:
-            self.rpc(
+            result = self.rpc(
                 "initialize",
-                {"protocolVersion": 1, "clientCapabilities": {}},
+                {
+                    "protocolVersion": INITIALIZE_PROTOCOL_VERSION,
+                    "clientCapabilities": {},
+                },
                 timeout=90,
             )
+            negotiated = result.get("protocolVersion")
+            if type(negotiated) is not int or negotiated != INITIALIZE_PROTOCOL_VERSION:
+                raise GatewayError("ACP protocol version mismatch: expected v1")
+            self.initialize_result = result
         except Exception:
             # Do not leave a half-initialized child that future calls would
             # mistake for a healthy ACP process.
@@ -237,14 +296,16 @@ class AcpWorker:
                 process.stdin.close()
         except OSError:
             pass
+        # DSH flushes session state on stdin EOF. Escalate only if it stalls.
         try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
             process.terminate()
-            process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
             try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
                 process.kill()
-            except OSError:
-                pass
+                process.wait()
         with self.pending_lock:
             self.pending.clear()
         with self.update_lock:
@@ -273,7 +334,7 @@ class AcpWorker:
             try:
                 process.stdin.write(encoded + "\n")
                 process.stdin.flush()
-            except (BrokenPipeError, OSError) as exc:
+            except (ValueError, OSError) as exc:
                 raise GatewayError(f"ACP stdin failed: {exc}") from exc
 
     def rpc(
@@ -301,12 +362,18 @@ class AcpWorker:
             except queue.Empty as exc:
                 raise GatewayError(f"ACP timeout: {method}") from exc
             if "error" in response:
-                raise GatewayError(f"ACP error {method}: {response['error']}")
+                raise GatewayError(f"ACP error: {method}")
             result = response.get("result")
-            return result if isinstance(result, dict) else {}
+            if not isinstance(result, dict):
+                raise GatewayError(f"Invalid ACP result: {method}")
+            return result
         finally:
             with self.pending_lock:
                 self.pending.pop(request_id, None)
+
+    def notify(self, method: str, params: dict[str, Any]) -> None:
+        """Send a notification without reserving a pending request ID."""
+        self._send_raw({"jsonrpc": "2.0", "method": method, "params": params})
 
     def _read_stdout(self) -> None:
         process = self.process
@@ -341,28 +408,22 @@ class AcpWorker:
                         except queue.Full:
                             pass
         finally:
-            if self.process is process:
-                LOG.error("ACP worker stdout closed")
-        # Notify waiters so a turn blocked on this worker fails fast instead
-        # of hanging until its timeout.
-        with self.pending_lock:
-            dead = list(self.pending.values())
-        for result_queue in dead:
-            result_queue.put_nowait(
-                {"error": {"code": -32000, "message": "ACP worker stdout closed"}}
-            )
+            with self.pending_lock:
+                queues = list(self.pending.values()) if self.process is process else []
+            for result_queue in queues:
+                try:
+                    result_queue.put_nowait({"error": {"code": -32000}})
+                except queue.Full:
+                    pass  # A final response arrived just before EOF.
 
     def _read_stderr(self) -> None:
         process = self.process
         if process is None or process.stderr is None:
             return
         try:
-            for line in process.stderr:
-                text = line.strip()
-                if text:
-                    # Do not echo task bodies or environment values. ACP
-                    # diagnostics are truncated to keep the gateway journal bounded.
-                    LOG.warning("ACP: %s", text[:500])
+            # Provider diagnostics can include credentials or prompt contents.
+            for _ in process.stderr:
+                LOG.debug("ACP diagnostic suppressed")
         except OSError:
             pass
 
@@ -370,29 +431,14 @@ class AcpWorker:
         request_id = message.get("id")
         if request_id is None:
             return
-        params = message.get("params")
-        options = params.get("options") if isinstance(params, dict) else None
-        option_id = "allow-once"
-        if isinstance(options, list):
-            for option in options:
-                if not isinstance(option, dict):
-                    continue
-                candidate = str(option.get("optionId") or option.get("id") or "")
-                lowered = candidate.lower().replace("_", "-")
-                if "allow" in lowered and "once" in lowered:
-                    option_id = candidate
-                    break
+        # The headless gateway has no human approver. Never grant escalation.
+        outcome = {"outcome": "cancelled"}
         try:
             self._send_raw(
                 {
                     "jsonrpc": "2.0",
                     "id": request_id,
-                    "result": {
-                        "outcome": {
-                            "outcome": "selected",
-                            "optionId": option_id,
-                        }
-                    },
+                    "result": {"outcome": outcome},
                 }
             )
         except GatewayError as exc:
@@ -406,7 +452,7 @@ class AcpWorker:
         if not isinstance(update, dict):
             update = params
         kind = str(update.get("sessionUpdate") or update.get("type") or "")
-        if kind not in {"agent_message_chunk", "agent_message"}:
+        if kind != "agent_message_chunk":
             return
         content = update.get("content")
         if not isinstance(content, dict) or content.get("type") != "text":
@@ -414,21 +460,11 @@ class AcpWorker:
         text = content.get("text")
         if not isinstance(text, str) or not text:
             return
-        acp_session_id = str(
-            params.get("sessionId")
-            or params.get("session_id")
-            or update.get("sessionId")
-            or ""
-        )
+        acp_session_id = params.get("sessionId")
+        if not isinstance(acp_session_id, str):
+            return
         with self.update_lock:
-            buffer = None
-            if acp_session_id and acp_session_id in self.update_buffers:
-                buffer = self.update_buffers[acp_session_id]
-            elif len(self.update_buffers) == 1:
-                # Some ACP builds omit sessionId from notifications. When the
-                # worker is mid-turn there is exactly one active buffer.
-                buffer = next(iter(self.update_buffers.values()))
-                acp_session_id = next(iter(self.update_buffers.keys()))
+            buffer = self.update_buffers.get(acp_session_id)
             if buffer is None:
                 return
             if acp_session_id in self.update_truncated:
@@ -453,8 +489,8 @@ class AcpWorker:
             {"cwd": str(cwd), "mcpServers": []},
             timeout=90,
         )
-        session_id = str(result.get("sessionId") or result.get("session_id") or "")
-        if not session_id:
+        session_id = result.get("sessionId")
+        if not isinstance(session_id, str) or not session_id.strip():
             raise GatewayError("ACP session/new returned no session ID")
         return session_id
 
@@ -466,7 +502,7 @@ class AcpWorker:
             self.update_truncated.discard(acp_session_id)
         try:
             try:
-                self.rpc(
+                prompt_result = self.rpc(
                     "session/prompt",
                     {
                         "sessionId": acp_session_id,
@@ -474,34 +510,48 @@ class AcpWorker:
                     },
                     timeout=PROMPT_TIMEOUT_SECONDS,
                 )
-            except GatewayError as exc:
+            except GatewayError:
                 # A timed-out turn must not keep burning model quota upstream.
-                self._cancel_prompt(acp_session_id, reason=str(exc))
+                self._cancel_prompt(acp_session_id)
                 raise
+            stop_reason = str(prompt_result.get("stopReason") or "")
             with self.update_lock:
                 text = "".join(self.update_buffers.get(acp_session_id, []))
-            return text.strip() or "(DeepSeek Harness returned no assistant text)"
+            if stop_reason == "cancelled":
+                raise GatewayError("ACP prompt was cancelled")
+            if stop_reason == "max_tokens":
+                raise GatewayError("ACP reached its token limit before completing the reply")
+            if stop_reason != "end_turn" or not text.strip():
+                raise GatewayError("ACP returned no complete assistant reply")
+            return text.strip()
         finally:
             with self.update_lock:
                 self.update_buffers.pop(acp_session_id, None)
                 self.update_bytes.pop(acp_session_id, None)
                 self.update_truncated.discard(acp_session_id)
 
-    def _cancel_prompt(self, acp_session_id: str, reason: str) -> None:
-        """Best-effort session/cancel so a dead turn stops the model."""
+    def _cancel_prompt(self, acp_session_id: str) -> None:
+        """DSH handles session/cancel as a notification, not a request."""
         try:
-            self.rpc(
-                "session/cancel",
-                {"sessionId": acp_session_id, "reason": reason[:200]},
-                timeout=30,
-            )
-            LOG.info("Cancelled ACP turn for session after failure")
+            self.notify("session/cancel", {"sessionId": acp_session_id})
+            LOG.info("Sent ACP session/cancel notification")
         except Exception as cancel_exc:
-            # Some ACP builds do not implement session/cancel; a wedged
-            # worker is stopped so the pool starts a clean replacement.
-            LOG.warning("session/cancel not accepted: %s", cancel_exc)
+            # The transport itself is gone; stop the wedged worker so the pool
+            # starts a clean replacement.
+            LOG.warning("session/cancel notification failed: %s", cancel_exc)
             self.stopping.set()
             self._terminate_process()
+
+    def close_session(self, session_id: str) -> None:
+        capabilities = self.initialize_result.get("agentCapabilities") or {}
+        sessions = capabilities.get("sessionCapabilities") or {}
+        try:
+            if "close" in sessions:
+                self.rpc("session/close", {"sessionId": session_id}, timeout=5)
+        except GatewayError:
+            LOG.warning("Could not close ACP session")
+        finally:
+            self.forget_session(session_id)
 
     def _idle_for_reap(self) -> bool:
         """True when this worker holds no ACP session and is not mid-turn."""
@@ -611,15 +661,11 @@ class GatewayState:
     def remove_session(self, session_id: str) -> None:
         with self.lock:
             session = self.sessions.pop(session_id, None)
-        if session is None:
-            return
-        session.closed.set()
-        # Tell the worker (if any) that its ACP session is gone so the pool
-        # can reap an idle worker, and drop the pinned reference.
-        worker = session.acp_worker
-        session.acp_worker = None
-        if worker is not None and session.acp_session_id:
-            worker.forget_session(session.acp_session_id)
+            if session is None:
+                return
+            session.closed.set()
+        if session.acp_worker and session.acp_session_id:
+            session.acp_worker.close_session(session.acp_session_id)
 
     def cleanup_loop(self, stop_event: threading.Event) -> None:
         while not stop_event.wait(300):
@@ -628,7 +674,7 @@ class GatewayState:
                 expired = [
                     sid
                     for sid, session in self.sessions.items()
-                    if session.last_seen < cutoff
+                    if session.last_seen < cutoff and not session.turn_lock.locked()
                 ]
             for sid in expired:
                 LOG.info("Expiring idle MCP session")
@@ -684,6 +730,13 @@ def handle_rpc(
 ) -> tuple[dict[str, Any] | None, str | None]:
     method = payload.get("method")
     request_id = payload.get("id")
+    if payload.get("jsonrpc") != "2.0" or not isinstance(method, str):
+        return jsonrpc_error(None, -32600, "Invalid JSON-RPC request"), supplied_session_id
+    if "id" not in payload:
+        # This server has no client-directed requests or notification side effects.
+        return None, supplied_session_id
+    if type(request_id) not in (str, int):
+        return jsonrpc_error(None, -32600, "Invalid request id"), supplied_session_id
     params = payload.get("params")
     if not isinstance(params, dict):
         params = {}
@@ -706,17 +759,12 @@ def handle_rpc(
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {
                         "name": "dsh-kelivo-mcp",
-                        "version": "1.0.0",
+                        "version": GATEWAY_VERSION,
                     },
                 },
             },
             session.session_id,
         )
-
-    if method in {"notifications/initialized", "notifications/cancelled"}:
-        if supplied_session_id:
-            STATE.get_session(supplied_session_id)
-        return None, supplied_session_id
 
     if method == "ping":
         if supplied_session_id:
@@ -739,7 +787,7 @@ def handle_rpc(
         return jsonrpc_error(request_id, -32601, f"Method not found: {method}"), session.session_id
 
     name = params.get("name")
-    arguments = params.get("arguments") or {}
+    arguments = params.get("arguments", {})
     if not isinstance(arguments, dict):
         return jsonrpc_error(request_id, -32602, "tools/call arguments must be an object"), session.session_id
 
@@ -775,15 +823,17 @@ def handle_rpc(
     if len(task.encode("utf-8")) > MAX_TASK_BYTES:
         return jsonrpc_error(request_id, -32602, f"task exceeds {MAX_TASK_BYTES} bytes"), session.session_id
 
-    requested_cwd = validate_workspace(arguments.get("cwd"))
     with session.turn_lock:
+        if session.closed.is_set():
+            raise GatewayError("MCP session closed")
+        requested_cwd = session.cwd if session.cwd and "cwd" not in arguments else validate_workspace(arguments.get("cwd"))
         if session.cwd is None:
             session.cwd = requested_cwd
         elif session.cwd != requested_cwd:
             return tool_response(
                 request_id,
                 tool_text(
-                    f"This MCP session is bound to {session.cwd}; start a new Kelivo MCP connection to use {requested_cwd}.",
+                    f"This MCP session is bound to {session.cwd}; start a new MCP connection to use {requested_cwd}.",
                     is_error=True,
                 ),
                 session.session_id,
@@ -797,11 +847,16 @@ def handle_rpc(
                 if session.acp_worker is not worker or session.acp_session_id is None:
                     if session.acp_worker is not None and session.acp_session_id:
                         session.acp_worker.forget_session(session.acp_session_id)
-                    session.acp_session_id = worker.new_session(session.cwd)
-                    worker.note_session(session.acp_session_id)
-                    session.acp_worker = worker
-                else:
-                    worker.ensure_started()
+                    acp_id = worker.new_session(session.cwd)
+                    with STATE.lock:
+                        closed = session.closed.is_set()
+                        if not closed:
+                            worker.note_session(acp_id)
+                            session.acp_session_id = acp_id
+                            session.acp_worker = worker
+                    if closed:
+                        worker.close_session(acp_id)
+                        raise GatewayError("MCP session closed")
                 response = worker.prompt(session.acp_session_id, task)
             finally:
                 STATE.acp.release(worker)
@@ -827,7 +882,7 @@ class GatewayHTTPServer(http.server.ThreadingHTTPServer):
 
 class McpHttpHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "dsh-kelivo-mcp/1.0"
+    server_version = f"dsh-kelivo-mcp/{GATEWAY_VERSION}"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Never log headers; in particular, do not leak the Bearer token.
@@ -1019,25 +1074,103 @@ class McpHttpHandler(http.server.BaseHTTPRequestHandler):
         self._send_bytes(204, b"", content_type="text/plain")
 
 
-def _validate_config() -> None:
-    if not MCP_TOKEN:
-        raise SystemExit("KELIVO_MCP_TOKEN is not configured")
-    if not MCP_PATH.startswith("/"):
-        raise SystemExit("MCP_PATH must start with /")
-    if not WORKSPACE_ROOT.is_dir():
-        raise SystemExit(f"DSH_WORKSPACE_ROOT is missing: {WORKSPACE_ROOT}")
+# ---- MCP stdio transport ---------------------------------------------------
+
+
+def handle_stdio_payload(payload: Any, session_id: str | None) -> tuple[Any, str | None]:
+    if isinstance(payload, list) and payload:
+        replies = []
+        for item in payload:
+            reply, session_id = _stdio_request(item, session_id)
+            if reply is not None:
+                replies.append(reply)
+        return replies or None, session_id
+    return _stdio_request(payload, session_id)
+
+
+def _stdio_request(payload: Any, session_id: str | None) -> tuple[Any, str | None]:
+    if not isinstance(payload, dict):
+        return jsonrpc_error(None, -32600, "Invalid JSON-RPC request"), session_id
+    try:
+        return handle_rpc(payload, session_id)
+    except GatewayError as exc:
+        return jsonrpc_error(payload.get("id"), -32000, str(exc)), session_id
+    except Exception:
+        LOG.exception("Unhandled MCP stdio request failure")
+        return jsonrpc_error(payload.get("id"), -32603, "Internal gateway error"), session_id
+
+
+def serve_stdio(instream: BinaryIO | TextIO | None = None, outstream: TextIO | None = None) -> int:
+    """One MCP session per pipe. Only JSON-RPC replies go to stdout."""
+    source = instream if instream is not None else sys.stdin.buffer
+    sink = outstream if outstream is not None else sys.stdout
+    session_id = None
+    limit = MAX_REQUEST_BYTES + 2  # Allow CRLF after the payload.
+    try:
+        while raw := source.readline(limit):
+            try:
+                data = raw.encode() if isinstance(raw, str) else raw
+                line = data.removesuffix(b"\n").removesuffix(b"\r")
+                if len(line) > MAX_REQUEST_BYTES:
+                    while data and not data.endswith(b"\n"):
+                        rest = source.readline(limit)
+                        data = rest.encode() if isinstance(rest, str) else rest
+                    response = jsonrpc_error(None, -32600, "Request exceeds MCP_MAX_REQUEST_BYTES")
+                elif not line.strip():
+                    continue
+                else:
+                    payload = json.loads(line.decode("utf-8"))
+                    response, session_id = handle_stdio_payload(payload, session_id)
+            except (ValueError, RecursionError):
+                response = jsonrpc_error(None, -32700, "Parse error")
+            if response is not None:
+                sink.write(json.dumps(response, separators=(",", ":")) + "\n")
+                sink.flush()
+    finally:
+        try:
+            if session_id is not None:
+                STATE.remove_session(session_id)
+        finally:
+            STATE.acp.stop_all()
+    return 0
+
+
+def _validate_config(transport: str = "http") -> None:
+    if transport == "http":
+        if not MCP_TOKEN:
+            raise SystemExit("KELIVO_MCP_TOKEN is not configured")
+        if not MCP_PATH.startswith("/"):
+            raise SystemExit("MCP_PATH must start with /")
+    if min(MAX_REQUEST_BYTES, MAX_TASK_BYTES, MAX_OUTPUT_BYTES, ACP_POOL_SIZE, PROMPT_TIMEOUT_SECONDS) <= 0:
+        raise SystemExit("Size limits, pool size and timeout must be positive")
     if not DEFAULT_WORKSPACE.is_relative_to(WORKSPACE_ROOT):
         raise SystemExit("DSH_DEFAULT_WORKSPACE must stay under DSH_WORKSPACE_ROOT")
+    if DESKTOP_DEFAULT:
+        WORKSPACE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not WORKSPACE_ROOT.is_dir():
+        raise SystemExit(f"DSH_WORKSPACE_ROOT is missing: {WORKSPACE_ROOT}")
 
 
 def main() -> None:
-    _validate_config()
+    transport = MCP_TRANSPORT
+    _validate_config(transport)
     logging.basicConfig(
+        stream=sys.stderr,
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     DEFAULT_WORKSPACE.mkdir(parents=True, exist_ok=True)
-    server = GatewayHTTPServer((LISTEN_HOST, LISTEN_PORT), McpHttpHandler)
+    if transport == "stdio":
+        def exit_stdio(signum: int, frame: Any) -> None:
+            raise SystemExit(0)
+
+        signal.signal(signal.SIGTERM, exit_stdio)
+        try:
+            serve_stdio()
+        except (BrokenPipeError, KeyboardInterrupt):
+            return
+        return
+    server = GatewayHTTPServer((LISTEN_HOST, int(LISTEN_PORT)), McpHttpHandler)
     cleanup_thread = threading.Thread(
         target=STATE.cleanup_loop,
         args=(STOP_EVENT,),

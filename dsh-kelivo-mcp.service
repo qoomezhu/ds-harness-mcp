@@ -7,7 +7,11 @@ Wants=network-online.target
 Type=simple
 User=ubuntu
 WorkingDirectory=/opt/dsh-kelivo-mcp
+# KELIVO_MCP_TOKEN (HTTP mode), optional DSH_ACP_COMMAND (default: dsh --profile acp),
+# DSH_WORKSPACE_ROOT, DSH_BASE_URL, ... live in this root-only file.
 EnvironmentFile=/etc/default/dsh-kelivo-mcp
+# Streamable HTTP (default). For MCP stdio instead, run `gateway.py --stdio` as a
+# child of the MCP host (no listener, no Bearer token; stdout is protocol-only).
 ExecStart=/usr/bin/python3 /opt/dsh-kelivo-mcp/gateway.py
 Restart=always
 RestartSec=5

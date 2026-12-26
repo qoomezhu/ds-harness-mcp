@@ -1,113 +1,137 @@
-# dsh-harness-mcp
+# ds-harness-mcp
 
-An authenticated **Streamable HTTP MCP gateway** for the
-[DeepSeek Harness](https://github.com/deepseek-ai) ACP server.
-
-It lets any MCP-only client (chat apps, mobile clients such as
-[Kelivo](https://github.com/Chevey339/kelivo), custom tooling) drive a
-DeepSeek Harness agent remotely over HTTPS, with multi-turn conversations,
-workspace confinement and no secrets in the client.
+Connect an MCP client to [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
+through its ACP profile. Run **Streamable HTTP** for a remote client such as
+[Kelivo](https://github.com/Chevey339/kelivo), or **stdio** for a local MCP host.
+Both transports expose `dsh_ping` and `dsh_prompt(task, cwd?)`. Follow-up prompts
+in one session retain conversation history.
 
 ```
-MCP client (Kelivo / any MCP host)
-        │  HTTPS + Bearer
-        ▼
-   nginx (TLS, public)
-        │  proxy_pass loopback
-        ▼
-┌──────────────────────────┐   stdio JSON-RPC   ┌─────────────────────┐
-│  gateway.py  (this repo) │ ─────────────────▶ │  DeepSeek Harness   │
-│  Streamable HTTP + SSE   │ ◀───────────────── │  ACP server (node)  │
-└──────────────────────────┘   session/update   └─────────────────────┘
+MCP client (Kelivo / any MCP host)          Local MCP host (spawns child)
+        │  HTTPS + Bearer                          │  MCP stdio (newline JSON-RPC)
+        ▼                                          ▼
+   nginx (TLS, public)                    gateway.py --stdio  (no token needed)
+        │  proxy_pass loopback                     │
+        ▼                                          │
+┌──────────────────────────┐                       │
+│  gateway.py  (this repo) │◀──────────────────────┘
+│  Streamable HTTP + SSE   │   stdio JSON-RPC
+│  or MCP stdio            │ ─────────────────▶ ┌──────────────────────────┐
+└──────────────────────────┘                    │  DeepSeek Harness ACP    │
+                                                │  dsh --profile acp       │
+                                                │  ACP v1                  │
+                                                └──────────────────────────┘
 ```
 
-## Why
+## DSH compatibility
 
-DeepSeek Harness ships an official **ACP** (Agent Client Protocol) interface —
-but editors like Kelivo only speak **MCP**. This gateway translates:
+Tested with the published `@deepseek-ai/dsh` packages **0.3.0-rc.5** and
+**0.4.0-alpha.2** on Node.js 24. Both speak ACP v1. See [Tests](#tests) for
+the two-turn checks against each CLI using a local model fixture.
 
-| MCP side | ACP side |
+| MCP | ACP |
 |---|---|
-| `initialize` (Streamable HTTP) | one long-lived ACP child process |
-| `tools/list` → `dsh_ping`, `dsh_prompt` | `initialize` / `session/new` |
-| `tools/call` `dsh_prompt` | `session/prompt` + streamed updates |
-| `MCP-Session-Id` | `sessionId` (multi-turn context kept) |
-| SSE `GET` channel | heartbeats while ACP streams |
+| `initialize`, `tools/list` | Local negotiation and schema; no model request |
+| `dsh_ping` | Start or reuse a worker; report live worker count |
+| `dsh_prompt` | `session/new` on first turn, then `session/prompt` and `session/update` |
+| `MCP-Session-Id` (HTTP) / connection (stdio) | One `sessionId` for subsequent turns |
+| DELETE / idle expiry (HTTP) or EOF (stdio) | `session/close` when advertised by DSH |
 
-One MCP session maps to one ACP session, so follow-up questions in the same
-client conversation continue the same Harness context.
+- **Launch**: the official ACP entry point is the `acp` profile —
+  `dsh --profile acp` (see `packages/bundle/acp-app/README.md` and
+  `packages/acp/acp/README.md`). Override with `DSH_ACP_COMMAND`. The old
+  example script (`node …/acp-demo/lib/bin.js -c cordis.yml`) is still
+  used **only** when `DSH_ACP_ENTRY` is set explicitly.
+- **Handshake**: `initialize` sends `protocolVersion: 1` (ACP v1; the harness SDK
+  exports `PROTOCOL_VERSION = 1`) and `clientCapabilities: {}`.
+- **Sessions**: `session/new` sends an absolute `cwd` and `mcpServers: []`.
+- **Prompts**: `session/prompt` sends `[{type:"text", text: task}]`; assistant
+  text arrives as `session/update` → `agent_message_chunk` notifications.
+- **Cancel is a notification**: the harness registers `session/cancel` with
+  `onNotification`, so the gateway sends a JSON-RPC notification with no `id`
+  and params `{"sessionId": …}` only. Sending it as a request would yield
+  `-32601 Method not found` (and previously caused the worker to be killed on
+  every timeout).
+- **Permissions**: the gateway answers `session/request_permission` with
+  `cancelled`. It cannot obtain interactive approval. Set the DSH permission
+  policy separately; restricting `cwd` does not sandbox the child process.
+- **Completion**: a cancelled turn, token limit, or missing assistant reply
+  produces a tool error, not a successful response.
 
 ## Features
 
 - **Two-tool MCP surface**: `dsh_ping` (health + live worker count) and `dsh_prompt(task, cwd?)`
-- **Worker pool** — each MCP session pins to one ACP child; parallel sessions
-  run on separate children (configurable via `DSH_ACP_POOL_SIZE`), idle
-  surplus workers are reaped automatically
-- **Multi-turn sessions** — MCP session ↔ ACP session mapping with automatic
-  re-creation if the ACP child restarts
-- **Streamable HTTP + SSE** — POST for requests, GET for the notification
-  channel, DELETE to tear down a session
-- **Bearer auth** with constant-time comparison; tokens only ever live in an
-  env file readable by the service user
-- **Workspace confinement** — `cwd` is resolved and must stay under
-  `DSH_WORKSPACE_ROOT`; locked after the first turn of a session
-- **Size limits** on request bodies (2 MB), task payloads (512 KB) and
-  streamed assistant output (`DSH_MAX_OUTPUT_BYTES`, 4 MB default) so a
-  runaway reply cannot exhaust gateway memory
-- **Turn timeout + cancel** — a turn exceeding `DSH_PROMPT_TIMEOUT_SECONDS`
-  receives a best-effort `session/cancel` upstream instead of silently
-  burning model quota; a wedged ACP child is recycled
-- **Session expiry** — idle MCP sessions are garbage collected
-- **Zero third-party dependencies** — Python 3.10+ standard library only
-- **Hardened systemd unit** — `ProtectSystem=strict`, `NoNewPrivileges`,
-  read-only `/home`, writable paths limited to the sandbox
-- **28 offline unit tests** — protocol, session, pool, truncation and cancel
-  paths covered without a real ACP child
+- **Two MCP transports**:
+  - **Streamable HTTP** — POST for requests, GET for the notification channel,
+    DELETE to tear down a session; Bearer auth required
+  - **stdio** — `gateway.py --stdio` (or `MCP_TRANSPORT=stdio`): newline-delimited
+    JSON-RPC on stdin/stdout for MCP hosts that spawn servers as child
+    processes; no Bearer token required, logs go to stderr, stdout is protocol-only
+- **Worker pool** — turns on a worker are serialized. Sessions reuse their
+  worker while it is alive; switching workers starts a new conversation.
+- **HTTP** — requires a Bearer token and expires idle sessions. Expose only
+  to trusted clients over TLS.
+- **Workspace** — the resolved `cwd` must be under `DSH_WORKSPACE_ROOT` and
+  cannot change mid-session.
+- **Limits** — configurable request, task and response sizes. When a turn
+  times out, the gateway sends a best-effort `session/cancel` notification.
 
 ## Requirements
 
-- Python 3.10+ (uses `pathlib.Path.is_relative_to`, `X | None` unions)
-- Node.js with a DeepSeek Harness ACP server (default paths expect the
-  `acp-server` example from the harness checkout — override with env vars)
-- An OpenAI-compatible model endpoint reachable from the host
-  (e.g. [cli-proxy-api](https://github.com/router-for-me/CLIProxyAPI) on
-  loopback)
+- Python 3.10+ (standard library only).
+- A `dsh` CLI that supports `dsh --profile acp`. For example, with Node 24
+  and npm: `npm install -g @deepseek-ai/dsh@0.3.0-rc.5`.
+- Configure a provider for your DSH profile. For the default DeepSeek provider,
+  supply `DEEPSEEK_API_KEY` to the gateway process. A custom base URL must
+  support the profile's API (Messages for the tested default, not just OpenAI
+  Chat Completions). Never put real keys in a checked-in client config.
 
 ## Configuration
 
-All configuration is via environment variables:
+CLI flags `--stdio`, `--http` or `--transport {http,stdio}` take priority over
+`MCP_TRANSPORT`. `$ROOT` below means the resolved `DSH_WORKSPACE_ROOT`.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `KELIVO_MCP_TOKEN` | — (required) | Bearer token clients must present |
+| `KELIVO_MCP_TOKEN` | — | Bearer token clients must present (required in HTTP mode; unused by stdio) |
+| `MCP_TRANSPORT` | `http` | `http` or `stdio`; `--stdio` / `--http` CLI flags override it |
 | `LISTEN_HOST` | `127.0.0.1` | Bind address — keep loopback, put nginx in front |
 | `LISTEN_PORT` | `18790` | Loopback listen port |
 | `MCP_PATH` | `/mcp` | JSON-RPC endpoint path |
-| `DSH_WORKSPACE_ROOT` | `/srv/agent` | Root all `cwd` values must stay under |
-| `DSH_DEFAULT_WORKSPACE` | `$ROOT/dsh/workspaces/default` | Workspace when `cwd` omitted |
-| `DSH_ACP_DIR` | `/opt/deepseek-harness/acp-server` | ACP child working directory |
-| `DSH_NODE` | `node` | Node executable |
-| `DSH_ACP_ENTRY` | harness `acp-demo/lib/bin.js` | ACP entry script |
-| `DSH_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible endpoint for the agent |
-| `DSH_RUNTIME_ROOT` | `$ROOT/.dsh-runtime` | HOME/XDG dirs for the ACP child |
-| `DSH_ACP_POOL_SIZE` | `2` | ACP child processes kept for parallel sessions |
-| `DSH_ACP_POOL_SIZE` | `2` | ACP child processes kept for parallel sessions |
+| `DSH_WORKSPACE_ROOT` | `/srv/agent` (HTTP), `~/.local/share/ds-harness-mcp` (stdio) | Only the stdio default root is created automatically; explicit roots must exist |
+| `DSH_DEFAULT_WORKSPACE` | `$ROOT/workspaces/default` | Workspace when `cwd` omitted |
+| `DSH_ACP_COMMAND` | — | Explicit ACP child command (shell-quoted); when unset the gateway runs `dsh --profile acp` |
+| `DSH_BIN` | `dsh` | `dsh` executable used when `DSH_ACP_COMMAND` is unset |
+| `DSH_ACP_PROFILE` | `acp` | Profile passed as `--profile` |
+| `DSH_ACP_DIR` | — | ACP child working directory; when unset the gateway uses `DSH_RUNTIME_ROOT` |
+| `DSH_ACP_ENTRY` | — | Legacy ACP entry script; enables `DSH_NODE <entry> -c $DSH_ACP_CONFIG` |
+| `DSH_NODE` | `node` | Node executable for the legacy entry only |
+| `DSH_BASE_URL` | — | Overrides `DEEPSEEK_BASE_URL` when set; only the legacy entry defaults to `http://127.0.0.1:11434/v1` |
+| `DSH_RUNTIME_ROOT` | `$ROOT/.dsh-runtime` | Child HOME and XDG data |
+| `DSH_HOME` | `$DSH_RUNTIME_ROOT/home` | DSH profile storage; set explicitly to reuse an existing profile |
+| `DSH_ACP_POOL_SIZE` | `2` | Target number of live workers to retain when reaping idle workers |
 | `MCP_MAX_REQUEST_BYTES` | `2097152` | Max request body |
 | `DSH_MAX_TASK_BYTES` | `524288` | Max task text |
 | `DSH_MAX_OUTPUT_BYTES` | `4194304` | Cap on streamed assistant text per turn |
 | `DSH_PROMPT_TIMEOUT_SECONDS` | `3600` | Wall clock for one turn before cancel |
 | `MCP_SESSION_IDLE_SECONDS` | `86400` | Idle session TTL |
-| `LOG_LEVEL` | `INFO` | Logging verbosity |
+| `LOG_LEVEL` | `INFO` | Logging verbosity (always to stderr in stdio mode) |
 
 ## Install
 
+### Streamable HTTP (systemd)
+
+The sample unit runs as `ubuntu` and expects a writable `/srv/agent`. Adjust
+`User` and `ReadWritePaths` to match your host. Ensure `dsh` and Node.js are
+on the service PATH (`DSH_PATH` overrides the inherited PATH for the child).
+
 ```bash
 sudo install -Dm755 gateway.py /opt/dsh-kelivo-mcp/gateway.py
-
-# Token + env (root-only readable)
-sudo install -Dm600 /dev/null /etc/default/dsh-kelivo-mcp
-echo 'KELIVO_MCP_TOKEN=<generate-a-long-random-token>' | sudo tee -a /etc/default/dsh-kelivo-mcp
-
+# Preserve any existing environment file. Add KELIVO_MCP_TOKEN and configure
+# the DSH provider here, not in the unit file or in the repository.
+sudo touch /etc/default/dsh-kelivo-mcp
+sudo chmod 600 /etc/default/dsh-kelivo-mcp
+sudoedit /etc/default/dsh-kelivo-mcp
 sudo cp dsh-kelivo-mcp.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now dsh-kelivo-mcp
@@ -115,7 +139,7 @@ sudo systemctl enable --now dsh-kelivo-mcp
 
 ### Public HTTPS with nginx
 
-The gateway binds loopback only. Expose it through nginx:
+The gateway binds loopback by default. Expose it through nginx:
 
 ```nginx
 location /dsh-mcp {
@@ -131,9 +155,44 @@ location /dsh-mcp {
 Point clients at `https://your-host/dsh-mcp` with header
 `Authorization: Bearer <token>`.
 
-## Client usage (Kelivo)
+### MCP stdio (local)
 
-- MCP type: **Streamable HTTP** (or SSE)
+For an MCP host that launches servers itself (Claude Desktop / Cursor / IDE
+agents / scripts), run the gateway in stdio mode. No listener, no Bearer token;
+the host's process boundary is the trust boundary. `stdout` carries only
+newline-delimited JSON-RPC; all logs go to `stderr`.
+
+```json
+{
+  "mcpServers": {
+    "deepseek-harness": {
+      "command": "python3",
+      "args": ["/absolute/path/to/gateway.py", "--stdio"]
+    }
+  }
+}
+```
+
+Replace the script path with your local checkout. If the host does not inherit
+your shell PATH, set `DSH_PATH` to include both the CLI and Node.js. Choose an
+existing `DSH_WORKSPACE_ROOT` to work outside the local default.
+
+To verify discovery without starting DSH:
+
+```bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | python3 gateway.py --stdio
+```
+
+In stdio mode one connection is one MCP session: after `initialize` the gateway
+remembers the MCP session id for the rest of the connection, and EOF on stdin
+closes the session and stops the ACP children it pinned.
+
+## Client usage (Kelivo, Streamable HTTP)
+
+- MCP type: **Streamable HTTP**
 - URL: `https://your-host:8443/dsh-mcp`
 - Header: `Authorization: Bearer <KELIVO_MCP_TOKEN>`
 - Tools appear as `dsh_ping` / `dsh_prompt`
@@ -154,34 +213,43 @@ curl -s https://host/dsh-mcp \
 Offline unit tests with a fake ACP child (no network, no model):
 
 ```bash
+python3 -m py_compile gateway.py tests/test_gateway.py
 python3 tests/test_gateway.py
 ```
 
 Covers protocol negotiation, session lifecycle, cwd confinement, turn
-serialization, ACP-crash recovery and error surfaces (22 tests).
+serialization, ACP-crash recovery, error surfaces, the latest DSH handshake
+(`dsh --profile acp` command resolution, ACP v1 initialize, protocol mismatch),
+`session/cancel` as a notification, and MCP stdio framing and teardown.
 
-## Design notes
+To run the integration suite, put a real `dsh` on PATH and run:
 
-- **Turn serialization**: each MCP session holds a `turn_lock`; prompts to one
-  ACP session are serialized because the update buffer is per-session.
-- **Crash recovery**: the ACP child carries a generation counter; if it was
-  restarted, the gateway transparently opens a fresh ACP session instead of
-  sending a stale session id (context is lost but the call still succeeds).
-- **No secret in the client**: the DeepSeek endpoint URL and any keys stay on
-  the server; clients only ever hold the gateway Bearer token.
-- **Stderr discipline**: ACP diagnostics are truncated to 500 chars and never
-  include task bodies.
+```bash
+dsh --version
+python3 tests/smoke_dsh.py
+```
+
+This starts a temporary loopback Messages server and a gateway with isolated
+HOME, temporary workspaces, and disposable test credentials. The suite checks
+both transports, tool discovery, ping, two-turn conversation history, and HTTP
+authentication and session deletion. It does not require a paid model call.
 
 ## Limitations
 
-- Single ACP child process shared by all MCP sessions (adequate for a
-  personal gateway; see `sample-acp-bridge` below for a process-pool design).
-- Tool-call / reasoning / plan updates from ACP are folded into the final
-  text; per-event streaming to MCP clients is not implemented.
+- MCP sessions are in memory. After an ACP worker is replaced the next prompt
+  starts a fresh context; sessions are not restored from disk.
+- Tool-call / reasoning / plan updates from ACP are ignored; only assistant
+  text (`agent_message_chunk`) is folded into the final reply. Per-event
+  streaming to MCP clients is not implemented.
 - No `notifications/tools/list_changed`, resources, prompts or sampling —
   the surface is deliberately two tools.
 - Long responses are returned as one text block after the ACP turn completes;
   the SSE channel carries heartbeats only.
+- Newer ACP controls (`session/set_config_option` for model / reasoning effort,
+  `session/list`, `session/resume`, `session/close`) are not exposed as MCP
+  tools yet.
+- stdio mode handles one request at a time (sequential loop), like most simple
+  stdio MCP servers.
 
 ## Similar projects
 
@@ -193,9 +261,6 @@ serialization, ACP-crash recovery and error surfaces (22 tests).
   — an in-process ACP server for DeepSeek Harness (editor-oriented, stdio).
 - [magicbear/agy-acp-bridge](https://github.com/magicbear/agy-acp-bridge) —
   ACP bridge for the Antigravity CLI.
-
-If you need MCP clients to reach DeepSeek Harness over the network, this is
-the piece those projects do not ship.
 
 ## License
 
